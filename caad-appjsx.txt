@@ -1,0 +1,536 @@
+import { useState, useEffect } from "react";
+import emailjs from "@emailjs/browser";
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+const CLINICS = [
+  { id: "endodoncia",      name: "Endodoncia",              icon: "🦷", color: "#e74c3c" },
+  { id: "periodoncia",     name: "Periodoncia",             icon: "🩸", color: "#8e44ad" },
+  { id: "operatoria",      name: "Operatoria Dental",       icon: "🔬", color: "#2980b9" },
+  { id: "estetica",        name: "Odontología Estética",    icon: "✨", color: "#f39c12" },
+  { id: "exodoncia",       name: "Exodoncia",               icon: "🪄", color: "#c0392b" },
+  { id: "ortodoncia",      name: "Ortodoncia",              icon: "😬", color: "#16a085" },
+  { id: "odontopediatria", name: "Odontopediatría",         icon: "👶", color: "#d35400" },
+  { id: "prostodoncia",    name: "Prostodoncia",            icon: "🦴", color: "#7f8c8d" },
+  { id: "cirugia",         name: "Cirugía Oral",            icon: "⚕️", color: "#2c3e50" },
+  { id: "diagnostico",     name: "Diagnóstico / Urgencias", icon: "🚨", color: "#e67e22" },
+];
+
+const HOURS = [
+  "8:00","8:30","9:00","9:30","10:00","10:30",
+  "11:00","11:30","12:00","12:30","13:00","13:30","14:00","14:30"
+];
+
+const ADMIN_PASSWORD = "caad2025";
+const STORAGE_KEY    = "caad_appointments";
+const BLOCKED_KEY    = "caad_blocked";
+const EJS_KEY        = "caad_emailjs";
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+function getNextWeekdays(n = 10) {
+  const days = []; let d = new Date();
+  while (days.length < n) {
+    d = new Date(d); d.setDate(d.getDate() + 1);
+    if (d.getDay() >= 1 && d.getDay() <= 5) days.push(new Date(d));
+  }
+  return days;
+}
+
+function fmtDate(d) {
+  if (!d) return "";
+  return new Date(d).toLocaleDateString("es-MX", { weekday:"long", day:"numeric", month:"long", year:"numeric" });
+}
+
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
+function slotKey(date, hour) { return `${date}__${hour}`; }
+
+function lsGet(key, fallback) {
+  try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; }
+  catch { return fallback; }
+}
+function lsSet(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+}
+
+// ─── AI Triage ───────────────────────────────────────────────────────────────
+async function triageComplaint(complaint) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514", max_tokens: 400,
+      system: `Eres un asistente de triage dental para CAAD, Tecnológico de Monterrey.
+Elige la clínica correcta: endodoncia, periodoncia, operatoria, estetica, exodoncia, ortodoncia, odontopediatria, prostodoncia, cirugia, diagnostico.
+Reglas: dolor intenso/pulsátil→endodoncia | encías/sangrado→periodoncia | caries/obturación→operatoria | estética/manchas→estetica | extraer diente→exodoncia | brackets/chuecados→ortodoncia | niño/<12→odontopediatria | prótesis/corona→prostodoncia | muela del juicio→cirugia | duda/urgencia→diagnostico.
+Responde SOLO JSON sin markdown: {"clinic":"id","reason":"1-2 oraciones en español dirigidas al paciente"}`,
+      messages: [{ role:"user", content:`Motivo: "${complaint}"` }]
+    })
+  });
+  const data = await res.json();
+  const text = data.content.map(i => i.text || "").join("").replace(/```json|```/g,"").trim();
+  return JSON.parse(text);
+}
+
+// ─── EmailJS Send ─────────────────────────────────────────────────────────────
+async function sendEmail(cfg, to, name, clinic, date, hour) {
+  await emailjs.send(
+    cfg.serviceId,
+    cfg.templateId,
+    { patient_name: name, patient_email: to, clinic, date: fmtDate(date), hour },
+    { publicKey: cfg.publicKey }
+  );
+}
+
+// ─── UI Helpers ───────────────────────────────────────────────────────────────
+const inp = (extra = {}) => ({
+  width: "100%", padding: "10px 12px", borderRadius: 8,
+  border: "2px solid #e2e8f0", fontSize: 14, boxSizing: "border-box",
+  outline: "none", fontFamily: "inherit", ...extra
+});
+
+function Field({ label, children }) {
+  return (
+    <div style={{ marginBottom: 14 }}>
+      <label style={{ fontSize: 13, fontWeight: 600, color: "#374151", display: "block", marginBottom: 5 }}>{label}</label>
+      {children}
+    </div>
+  );
+}
+
+function Btn({ onClick, disabled, children, variant = "primary", style = {} }) {
+  const base = { width:"100%", padding:"13px", borderRadius:10, fontSize:15, fontWeight:600, cursor:disabled?"not-allowed":"pointer", border:"none" };
+  const variants = {
+    primary: { background: disabled ? "#94a3b8" : "#003087", color: "white" },
+    ghost:   { background: "#f1f5f9", color: "#475569" },
+  };
+  return <button onClick={onClick} disabled={disabled} style={{ ...base, ...variants[variant], ...style }}>{children}</button>;
+}
+
+// ─── App ──────────────────────────────────────────────────────────────────────
+export default function App() {
+  const [view, setView]           = useState("patient");
+  const [step, setStep]           = useState(1);
+  const [appointments, setAppts]  = useState(() => lsGet(STORAGE_KEY, []));
+  const [blocked, setBlocked]     = useState(() => lsGet(BLOCKED_KEY, []));
+  const [ejsCfg, setEjsCfg]       = useState(() => lsGet(EJS_KEY, { serviceId:"", templateId:"", publicKey:"" }));
+  const [ejsInput, setEjsInput]   = useState(ejsCfg);
+  const [showEjsModal, setShowEjsModal] = useState(false);
+  const [testEmail, setTestEmail] = useState("");
+  const [testStatus, setTestStatus] = useState(null);
+
+  // Patient state
+  const [pName, setPName]     = useState("");
+  const [pEmail, setPEmail]   = useState("");
+  const [pPhone, setPPhone]   = useState("");
+  const [complaint, setComplaint] = useState("");
+  const [triaging, setTriaging]   = useState(false);
+  const [suggested, setSuggested] = useState(null);
+  const [aiReason, setAiReason]   = useState("");
+  const [selClinic, setSelClinic] = useState(null);
+  const [selDate, setSelDate]     = useState(null);
+  const [selHour, setSelHour]     = useState(null);
+  const [booking, setBooking]     = useState(false);
+  const [booked, setBooked]       = useState(null);
+  const [emailStatus, setEmailStatus] = useState(null);
+
+  // Admin state
+  const [adminAuthed, setAdminAuthed] = useState(false);
+  const [adminPw, setAdminPw]         = useState("");
+  const [adminErr, setAdminErr]       = useState("");
+  const [filterClinic, setFilterClinic] = useState("all");
+  const [adminTab, setAdminTab]         = useState("citas");
+
+  const weekdays    = getNextWeekdays(10);
+  const ejsReady    = !!(ejsCfg.serviceId && ejsCfg.templateId && ejsCfg.publicKey);
+
+  function saveAppts(list)    { lsSet(STORAGE_KEY, list); setAppts(list); }
+  function saveBlocked(list)  { lsSet(BLOCKED_KEY, list); setBlocked(list); }
+
+  function isSlotTaken(ds, h) {
+    return appointments.some(a => a.date===ds && a.hour===h && a.status!=="cancelada")
+      || blocked.includes(slotKey(ds, h));
+  }
+
+  async function handleTriage() {
+    setTriaging(true);
+    try {
+      const r = await triageComplaint(complaint);
+      const c = CLINICS.find(x => x.id === r.clinic) || CLINICS[9];
+      setSuggested(c); setSelClinic(c); setAiReason(r.reason);
+    } catch {
+      setSuggested(CLINICS[9]); setSelClinic(CLINICS[9]);
+      setAiReason("Te dirigimos a Diagnóstico para una valoración inicial.");
+    }
+    setTriaging(false);
+    setStep(3);
+  }
+
+  async function handleBook() {
+    setBooking(true);
+    const appt = {
+      id: uid(), name: pName, email: pEmail, phone: pPhone,
+      complaint, clinic: selClinic.id, date: selDate, hour: selHour,
+      status: "confirmada", createdAt: new Date().toISOString()
+    };
+    saveAppts([...appointments, appt]);
+    setBooked(appt);
+
+    if (pEmail && ejsReady) {
+      setEmailStatus("sending");
+      try {
+        await sendEmail(ejsCfg, pEmail, pName, selClinic.name, selDate, selHour);
+        setEmailStatus("sent");
+      } catch(e) { setEmailStatus("failed:" + e.message); }
+    }
+    setBooking(false);
+    setStep(4);
+  }
+
+  function resetPatient() {
+    setStep(1); setPName(""); setPEmail(""); setPPhone(""); setComplaint("");
+    setSuggested(null); setAiReason(""); setSelClinic(null);
+    setSelDate(null); setSelHour(null); setBooked(null); setEmailStatus(null);
+  }
+
+  function cancelAppt(id) {
+    saveAppts(appointments.map(a => a.id===id ? {...a, status:"cancelada"} : a));
+  }
+
+  function toggleBlock(ds, h) {
+    const k = slotKey(ds, h);
+    saveBlocked(blocked.includes(k) ? blocked.filter(x=>x!==k) : [...blocked, k]);
+  }
+
+  function saveEjs() {
+    lsSet(EJS_KEY, ejsInput);
+    setEjsCfg(ejsInput);
+    setTestStatus(null);
+  }
+
+  async function sendTestEmail() {
+    setTestStatus("sending");
+    try {
+      await sendEmail(ejsInput, testEmail, "Paciente Prueba", "Endodoncia", new Date().toISOString().slice(0,10), "10:00");
+      setTestStatus("✅ Correo enviado exitosamente");
+    } catch(e) { setTestStatus("❌ " + e.message); }
+  }
+
+  const filteredAppts = filterClinic==="all" ? appointments : appointments.filter(a => a.clinic===filterClinic);
+
+  // ── Render ────────────────────────────────────────────────────────────────
+  return (
+    <div style={{ minHeight:"100vh", background:"#f0f4f8", fontFamily:"'Segoe UI',sans-serif" }}>
+
+      {/* Header */}
+      <div style={{ background:"#003087", color:"white", padding:"16px 24px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+          <div style={{ width:42, height:42, background:"white", borderRadius:10, display:"flex", alignItems:"center", justifyContent:"center", fontSize:22 }}>🦷</div>
+          <div>
+            <div style={{ fontSize:18, fontWeight:700 }}>CAAD — Clínica de Atención Dental</div>
+            <div style={{ fontSize:12, opacity:0.75 }}>Tecnológico de Monterrey · Atención supervisada de calidad</div>
+          </div>
+        </div>
+        <div style={{ display:"flex", gap:8 }}>
+          {["patient","admin"].map(v => (
+            <button key={v} onClick={()=>{ setView(v); if(v==="patient") resetPatient(); }}
+              style={{ padding:"7px 14px", borderRadius:8, border:"none", background:view===v?"white":"transparent", color:view===v?"#003087":"white", fontWeight:600, fontSize:13, cursor:"pointer" }}>
+              {v==="patient"?"Portal":"Admin"}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* ── PATIENT ── */}
+      {view==="patient" && (
+        <div style={{ maxWidth:620, margin:"28px auto", padding:"0 16px" }}>
+
+          {step < 4 && (
+            <div style={{ display:"flex", alignItems:"center", marginBottom:24, background:"white", borderRadius:12, padding:"12px 20px", boxShadow:"0 1px 6px rgba(0,0,0,0.06)" }}>
+              {["Tus datos","Motivo","Clínica & horario","Confirmado"].map((s,i) => (
+                <div key={i} style={{ display:"flex", alignItems:"center", flex:i<3?1:0 }}>
+                  <div style={{ display:"flex", flexDirection:"column", alignItems:"center", gap:4 }}>
+                    <div style={{ width:26, height:26, borderRadius:"50%", display:"flex", alignItems:"center", justifyContent:"center", fontSize:12, fontWeight:700, background:step>i+1?"#003087":step===i+1?"#003087":"#e2e8f0", color:step>=i+1?"white":"#94a3b8" }}>{step>i+1?"✓":i+1}</div>
+                    <span style={{ fontSize:10, color:step===i+1?"#003087":"#94a3b8", fontWeight:600, whiteSpace:"nowrap" }}>{s}</span>
+                  </div>
+                  {i<3 && <div style={{ flex:1, height:2, background:step>i+1?"#003087":"#e2e8f0", margin:"0 4px", marginBottom:14 }} />}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Step 1 */}
+          {step===1 && (
+            <div style={{ background:"white", borderRadius:16, padding:28, boxShadow:"0 2px 12px rgba(0,0,0,0.07)" }}>
+              <h2 style={{ color:"#003087", marginBottom:4, fontSize:20 }}>Datos del paciente</h2>
+              <p style={{ color:"#64748b", fontSize:14, marginBottom:20 }}>Completa tu información para continuar.</p>
+              <Field label="Nombre completo *">
+                <input value={pName} onChange={e=>setPName(e.target.value)} placeholder="Ej. Juan Pérez García" style={inp()} onFocus={e=>e.target.style.borderColor="#003087"} onBlur={e=>e.target.style.borderColor="#e2e8f0"} />
+              </Field>
+              <Field label="Correo electrónico *">
+                <input value={pEmail} onChange={e=>setPEmail(e.target.value)} placeholder="para enviarte tu recordatorio" style={inp()} onFocus={e=>e.target.style.borderColor="#003087"} onBlur={e=>e.target.style.borderColor="#e2e8f0"} />
+              </Field>
+              <Field label="Teléfono">
+                <input value={pPhone} onChange={e=>setPPhone(e.target.value)} placeholder="(opcional)" style={inp()} onFocus={e=>e.target.style.borderColor="#003087"} onBlur={e=>e.target.style.borderColor="#e2e8f0"} />
+              </Field>
+              <Btn onClick={()=>setStep(2)} disabled={!pName.trim()||!pEmail.trim()}>Continuar →</Btn>
+            </div>
+          )}
+
+          {/* Step 2 */}
+          {step===2 && (
+            <div style={{ background:"white", borderRadius:16, padding:28, boxShadow:"0 2px 12px rgba(0,0,0,0.07)" }}>
+              <h2 style={{ color:"#003087", marginBottom:4, fontSize:20 }}>¿Cuál es tu molestia principal?</h2>
+              <p style={{ color:"#64748b", fontSize:14, marginBottom:20 }}>Escribe con tus propias palabras.</p>
+              <textarea value={complaint} onChange={e=>setComplaint(e.target.value)}
+                placeholder='"Me sangran las encías..." o "Tengo dolor muy fuerte en una muela..."'
+                style={{ ...inp(), minHeight:120, resize:"vertical", lineHeight:1.6 }}
+                onFocus={e=>e.target.style.borderColor="#003087"} onBlur={e=>e.target.style.borderColor="#e2e8f0"} />
+              <div style={{ display:"flex", gap:10, marginTop:16 }}>
+                <Btn onClick={()=>setStep(1)} variant="ghost" style={{ width:"auto", padding:"13px 20px" }}>← Atrás</Btn>
+                <Btn onClick={handleTriage} disabled={!complaint.trim()||triaging}>{triaging?"⏳ Analizando...":"Analizar y continuar →"}</Btn>
+              </div>
+            </div>
+          )}
+
+          {/* Step 3 */}
+          {step===3 && (
+            <div>
+              <div style={{ background:"white", borderRadius:16, padding:20, boxShadow:"0 2px 12px rgba(0,0,0,0.07)", marginBottom:16 }}>
+                <div style={{ display:"flex", gap:14, padding:14, background:"#f0f7ff", borderRadius:10, borderLeft:`4px solid ${suggested?.color}` }}>
+                  <div style={{ fontSize:32 }}>{suggested?.icon}</div>
+                  <div>
+                    <div style={{ fontSize:11, color:"#64748b", fontWeight:700, textTransform:"uppercase", letterSpacing:1 }}>Clínica sugerida</div>
+                    <div style={{ fontSize:18, fontWeight:700, color:"#003087" }}>{suggested?.name}</div>
+                    <div style={{ fontSize:13, color:"#475569", marginTop:3 }}>{aiReason}</div>
+                  </div>
+                </div>
+                <details style={{ marginTop:12 }}>
+                  <summary style={{ fontSize:13, color:"#64748b", cursor:"pointer" }}>¿Prefieres otra clínica?</summary>
+                  <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8, marginTop:10 }}>
+                    {CLINICS.map(c => (
+                      <div key={c.id} onClick={()=>setSelClinic(c)} style={{ padding:"10px 12px", borderRadius:8, cursor:"pointer", display:"flex", alignItems:"center", gap:8, border:`2px solid ${selClinic?.id===c.id?c.color:"#e2e8f0"}`, background:selClinic?.id===c.id?`${c.color}12`:"white", fontSize:13, fontWeight:600 }}>
+                        <span>{c.icon}</span><span>{c.name}</span>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              </div>
+
+              <div style={{ background:"white", borderRadius:16, padding:24, boxShadow:"0 2px 12px rgba(0,0,0,0.07)" }}>
+                <h3 style={{ color:"#003087", marginBottom:4 }}>Selecciona fecha y hora</h3>
+                <p style={{ color:"#64748b", fontSize:13, marginBottom:16 }}>Lunes a Viernes · 8:00 – 15:00 hrs</p>
+                <Field label="Fecha disponible">
+                  <div style={{ display:"flex", gap:8, flexWrap:"wrap" }}>
+                    {weekdays.map((d,i) => {
+                      const ds = d.toISOString().slice(0,10), sel = selDate===ds;
+                      return (
+                        <div key={i} onClick={()=>{ setSelDate(ds); setSelHour(null); }} style={{ padding:"9px 13px", borderRadius:8, cursor:"pointer", textAlign:"center", border:`2px solid ${sel?"#003087":"#e2e8f0"}`, background:sel?"#e8f0ff":"white", fontSize:13, fontWeight:600 }}>
+                          <div style={{ fontSize:10, color:"#64748b" }}>{["Lun","Mar","Mié","Jue","Vie"][d.getDay()-1]}</div>
+                          <div>{d.getDate()}/{d.getMonth()+1}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </Field>
+                {selDate && (
+                  <Field label="Hora">
+                    <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
+                      {HOURS.map(h => {
+                        const taken = isSlotTaken(selDate,h), sel = selHour===h;
+                        return (
+                          <div key={h} onClick={()=>!taken&&setSelHour(h)} style={{ padding:"7px 11px", borderRadius:7, fontSize:13, fontWeight:500, cursor:taken?"not-allowed":"pointer", border:`2px solid ${sel?"#003087":taken?"#fecaca":"#e2e8f0"}`, background:sel?"#003087":taken?"#fff5f5":"white", color:sel?"white":taken?"#ef4444":"#374151", textDecoration:taken?"line-through":"none" }}>
+                            {h}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <p style={{ fontSize:11, color:"#94a3b8", marginTop:6 }}>🔴 No disponible</p>
+                  </Field>
+                )}
+                <div style={{ display:"flex", gap:10, marginTop:8 }}>
+                  <Btn onClick={()=>setStep(2)} variant="ghost" style={{ width:"auto", padding:"13px 20px" }}>← Atrás</Btn>
+                  <Btn onClick={handleBook} disabled={!selClinic||!selDate||!selHour||booking}>{booking?"⏳ Agendando...":"Confirmar cita →"}</Btn>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Step 4 */}
+          {step===4 && booked && (
+            <div style={{ background:"white", borderRadius:16, padding:32, boxShadow:"0 2px 12px rgba(0,0,0,0.07)", textAlign:"center" }}>
+              <div style={{ fontSize:52 }}>🎉</div>
+              <h2 style={{ color:"#003087", fontSize:22, marginBottom:4 }}>¡Cita confirmada!</h2>
+              <p style={{ color:"#64748b", marginBottom:24 }}>Tu cita ha sido registrada en CAAD.</p>
+              <div style={{ background:"#f8fafc", borderRadius:12, padding:20, textAlign:"left", marginBottom:16 }}>
+                {[["Paciente",booked.name],["Clínica",`${CLINICS.find(c=>c.id===booked.clinic)?.icon} ${CLINICS.find(c=>c.id===booked.clinic)?.name}`],["Fecha",fmtDate(booked.date)],["Hora",`${booked.hour} hrs`]].map(([k,v])=>(
+                  <div key={k} style={{ display:"flex", justifyContent:"space-between", padding:"8px 0", borderBottom:"1px solid #e2e8f0", fontSize:14 }}>
+                    <span style={{ color:"#64748b", fontWeight:600 }}>{k}</span>
+                    <span style={{ color:"#1e293b", fontWeight:500 }}>{v}</span>
+                  </div>
+                ))}
+              </div>
+              {pEmail && (
+                <div style={{ borderRadius:10, padding:12, marginBottom:16, fontSize:13,
+                  ...(emailStatus==="sent"?{background:"#f0fff4",border:"1px solid #86efac",color:"#166534"}
+                    :emailStatus?.startsWith("failed")?{background:"#fff5f5",border:"1px solid #fca5a5",color:"#dc2626"}
+                    :emailStatus==="sending"?{background:"#eff6ff",border:"1px solid #93c5fd",color:"#1d4ed8"}
+                    :{background:"#f8fafc",border:"1px solid #e2e8f0",color:"#64748b"}) }}>
+                  {emailStatus==="sent" && `✅ Recordatorio enviado a ${pEmail}`}
+                  {emailStatus?.startsWith("failed") && `⚠️ Error al enviar: ${emailStatus.replace("failed:","")}`}
+                  {emailStatus==="sending" && "📩 Enviando recordatorio..."}
+                  {!emailStatus && !ejsReady && "⚙️ Configura EmailJS en Admin para activar recordatorios."}
+                </div>
+              )}
+              <div style={{ background:"#f0fff4", border:"1px solid #86efac", borderRadius:10, padding:12, marginBottom:20, fontSize:13, color:"#166534" }}>
+                📋 Llega <strong>10 minutos antes</strong> con identificación oficial.
+              </div>
+              <Btn onClick={resetPatient} variant="ghost">Agendar otra cita</Btn>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── ADMIN ── */}
+      {view==="admin" && (
+        <div style={{ maxWidth:860, margin:"28px auto", padding:"0 16px" }}>
+          {!adminAuthed ? (
+            <div style={{ background:"white", borderRadius:16, padding:36, maxWidth:360, margin:"60px auto", textAlign:"center", boxShadow:"0 2px 12px rgba(0,0,0,0.07)" }}>
+              <div style={{ fontSize:40, marginBottom:12 }}>🔐</div>
+              <h2 style={{ color:"#003087", marginBottom:20 }}>Acceso Admin</h2>
+              <input type="password" value={adminPw} onChange={e=>setAdminPw(e.target.value)} placeholder="Contraseña"
+                onKeyDown={e=>e.key==="Enter"&&(adminPw===ADMIN_PASSWORD?(setAdminAuthed(true),setAdminErr("")):(setAdminErr("Contraseña incorrecta")))}
+                style={{ ...inp(), marginBottom:10, textAlign:"center" }} />
+              {adminErr && <p style={{ color:"#ef4444", fontSize:13, marginBottom:8 }}>{adminErr}</p>}
+              <Btn onClick={()=>adminPw===ADMIN_PASSWORD?(setAdminAuthed(true),setAdminErr("")):(setAdminErr("Contraseña incorrecta"))}>Entrar</Btn>
+            </div>
+          ) : (
+            <div>
+              <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:20, flexWrap:"wrap", gap:10 }}>
+                <h2 style={{ color:"#003087", margin:0 }}>Panel de Administración</h2>
+                <div style={{ display:"flex", gap:8 }}>
+                  <button onClick={()=>{ setEjsInput(ejsCfg); setTestStatus(null); setShowEjsModal(true); }}
+                    style={{ padding:"8px 14px", borderRadius:8, border:`2px solid ${ejsReady?"#86efac":"#e2e8f0"}`, background:ejsReady?"#f0fff4":"white", fontSize:13, fontWeight:600, cursor:"pointer", color:ejsReady?"#166534":"#475569" }}>
+                    {ejsReady?"✅ EmailJS listo":"⚙️ Configurar EmailJS"}
+                  </button>
+                  <button onClick={()=>setAdminAuthed(false)} style={{ padding:"8px 14px", borderRadius:8, border:"none", background:"#f1f5f9", fontSize:13, fontWeight:600, cursor:"pointer", color:"#475569" }}>Cerrar sesión</button>
+                </div>
+              </div>
+
+              <div style={{ display:"flex", gap:4, marginBottom:20, background:"white", borderRadius:12, padding:6, boxShadow:"0 1px 6px rgba(0,0,0,0.06)", width:"fit-content" }}>
+                {["citas","bloquear"].map(t=>(
+                  <button key={t} onClick={()=>setAdminTab(t)} style={{ padding:"8px 18px", borderRadius:8, border:"none", background:adminTab===t?"#003087":"transparent", color:adminTab===t?"white":"#64748b", fontSize:13, fontWeight:600, cursor:"pointer" }}>
+                    {t==="citas"?"📋 Citas":"🚫 Bloquear horarios"}
+                  </button>
+                ))}
+              </div>
+
+              {adminTab==="citas" && (
+                <div>
+                  <div style={{ display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:12, marginBottom:20 }}>
+                    {[["Total",appointments.length,"#003087"],["Confirmadas",appointments.filter(a=>a.status==="confirmada").length,"#16a34a"],["Canceladas",appointments.filter(a=>a.status==="cancelada").length,"#dc2626"]].map(([l,v,c])=>(
+                      <div key={l} style={{ background:"white", borderRadius:12, padding:16, boxShadow:"0 1px 6px rgba(0,0,0,0.06)", textAlign:"center" }}>
+                        <div style={{ fontSize:28, fontWeight:700, color:c }}>{v}</div>
+                        <div style={{ fontSize:13, color:"#64748b" }}>{l}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{ display:"flex", gap:8, marginBottom:16, flexWrap:"wrap" }}>
+                    <button onClick={()=>setFilterClinic("all")} style={{ padding:"6px 14px", borderRadius:20, border:`2px solid ${filterClinic==="all"?"#003087":"#e2e8f0"}`, background:filterClinic==="all"?"#003087":"white", color:filterClinic==="all"?"white":"#374151", fontSize:12, fontWeight:600, cursor:"pointer" }}>Todas</button>
+                    {CLINICS.map(c=>(
+                      <button key={c.id} onClick={()=>setFilterClinic(c.id)} style={{ padding:"6px 14px", borderRadius:20, border:`2px solid ${filterClinic===c.id?c.color:"#e2e8f0"}`, background:filterClinic===c.id?c.color:"white", color:filterClinic===c.id?"white":"#374151", fontSize:12, fontWeight:600, cursor:"pointer" }}>{c.icon} {c.name}</button>
+                    ))}
+                  </div>
+                  {filteredAppts.length===0 ? (
+                    <div style={{ background:"white", borderRadius:12, padding:40, textAlign:"center", color:"#94a3b8" }}>No hay citas registradas.</div>
+                  ) : (
+                    <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+                      {[...filteredAppts].sort((a,b)=>new Date(a.date+" "+a.hour)-new Date(b.date+" "+b.hour)).map(a => {
+                        const c = CLINICS.find(x=>x.id===a.clinic);
+                        return (
+                          <div key={a.id} style={{ background:"white", borderRadius:12, padding:16, boxShadow:"0 1px 6px rgba(0,0,0,0.06)", display:"flex", alignItems:"center", justifyContent:"space-between", gap:12, opacity:a.status==="cancelada"?0.5:1, borderLeft:`4px solid ${c?.color}` }}>
+                            <div style={{ flex:1 }}>
+                              <div style={{ fontWeight:700, color:"#1e293b" }}>{a.name}</div>
+                              <div style={{ fontSize:13, color:"#64748b" }}>{c?.icon} {c?.name} · {fmtDate(a.date)} · {a.hour} hrs</div>
+                              {a.email && <div style={{ fontSize:12, color:"#94a3b8" }}>{a.email}</div>}
+                              <div style={{ fontSize:12, color:"#94a3b8", fontStyle:"italic" }}>"{a.complaint?.slice(0,80)}{a.complaint?.length>80?"...":""}"</div>
+                            </div>
+                            <div style={{ display:"flex", flexDirection:"column", alignItems:"flex-end", gap:6 }}>
+                              <span style={{ fontSize:11, fontWeight:700, padding:"3px 8px", borderRadius:20, background:a.status==="confirmada"?"#dcfce7":"#fee2e2", color:a.status==="confirmada"?"#16a34a":"#dc2626" }}>{a.status}</span>
+                              {a.status==="confirmada" && <button onClick={()=>cancelAppt(a.id)} style={{ fontSize:11, padding:"4px 10px", borderRadius:6, border:"1px solid #fca5a5", background:"white", color:"#ef4444", cursor:"pointer", fontWeight:600 }}>Cancelar</button>}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {adminTab==="bloquear" && (
+                <div style={{ background:"white", borderRadius:16, padding:24, boxShadow:"0 2px 12px rgba(0,0,0,0.07)" }}>
+                  <h3 style={{ color:"#003087", marginBottom:4 }}>Bloquear horarios</h3>
+                  <p style={{ color:"#64748b", fontSize:13, marginBottom:20 }}>Clic para bloquear/desbloquear. 🚫 bloqueado · 📋 con cita</p>
+                  {weekdays.slice(0,7).map(d => {
+                    const ds = d.toISOString().slice(0,10);
+                    return (
+                      <div key={ds} style={{ marginBottom:16 }}>
+                        <div style={{ fontSize:13, fontWeight:700, color:"#374151", marginBottom:8 }}>
+                          {["Lunes","Martes","Miércoles","Jueves","Viernes"][d.getDay()-1]} {d.getDate()}/{d.getMonth()+1}
+                        </div>
+                        <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
+                          {HOURS.map(h => {
+                            const k=slotKey(ds,h), isBlocked=blocked.includes(k), hasCita=appointments.some(a=>a.date===ds&&a.hour===h&&a.status!=="cancelada");
+                            return (
+                              <div key={h} onClick={()=>!hasCita&&toggleBlock(ds,h)} style={{ padding:"6px 10px", borderRadius:7, fontSize:12, fontWeight:600, cursor:hasCita?"not-allowed":"pointer", border:`2px solid ${hasCita?"#fde68a":isBlocked?"#ef4444":"#e2e8f0"}`, background:hasCita?"#fffbeb":isBlocked?"#fee2e2":"#f8fafc", color:hasCita?"#92400e":isBlocked?"#ef4444":"#374151" }}>
+                                {h}{isBlocked?" 🚫":hasCita?" 📋":""}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* EmailJS Modal */}
+      {showEjsModal && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.5)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:999 }}>
+          <div style={{ background:"white", borderRadius:16, padding:28, maxWidth:440, width:"90%", boxShadow:"0 8px 32px rgba(0,0,0,0.2)" }}>
+            <h3 style={{ color:"#003087", marginBottom:6 }}>⚙️ Configurar EmailJS</h3>
+            <p style={{ color:"#64748b", fontSize:13, marginBottom:18 }}>Credenciales de <a href="https://emailjs.com" target="_blank" rel="noreferrer" style={{ color:"#003087" }}>emailjs.com</a>. Se guardan en localStorage.</p>
+            {[["Service ID","serviceId","service_xxxxxxx"],["Template ID","templateId","template_xxxxxxx"],["Public Key","publicKey","tu public key"]].map(([label,key,ph])=>(
+              <Field key={key} label={label}>
+                <input value={ejsInput[key]} onChange={e=>setEjsInput(p=>({...p,[key]:e.target.value}))} placeholder={ph} style={{ ...inp(), fontFamily:"monospace", fontSize:13 }} />
+              </Field>
+            ))}
+            <div style={{ display:"flex", gap:8, marginTop:8 }}>
+              <Btn onClick={()=>setShowEjsModal(false)} variant="ghost" style={{ width:"auto", padding:"12px 20px" }}>Cancelar</Btn>
+              <Btn onClick={()=>{ saveEjs(); setShowEjsModal(false); }} disabled={!ejsInput.serviceId||!ejsInput.templateId||!ejsInput.publicKey}>Guardar</Btn>
+            </div>
+            <div style={{ marginTop:20, borderTop:"1px solid #e2e8f0", paddingTop:16 }}>
+              <p style={{ fontSize:13, fontWeight:600, color:"#374151", marginBottom:8 }}>🧪 Probar envío</p>
+              <div style={{ display:"flex", gap:8 }}>
+                <input value={testEmail} onChange={e=>setTestEmail(e.target.value)} placeholder="tu@correo.com" style={{ ...inp(), flex:1 }} />
+                <button onClick={sendTestEmail} disabled={!testEmail||testStatus==="sending"||!ejsInput.serviceId||!ejsInput.templateId||!ejsInput.publicKey}
+                  style={{ padding:"10px 16px", borderRadius:8, border:"none", background:"#003087", color:"white", fontSize:13, fontWeight:600, cursor:"pointer", whiteSpace:"nowrap" }}>
+                  {testStatus==="sending"?"Enviando...":"Probar"}
+                </button>
+              </div>
+              {testStatus && testStatus!=="sending" && (
+                <p style={{ fontSize:12, marginTop:8, color:testStatus.startsWith("✅")?"#16a34a":"#dc2626" }}>{testStatus}</p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div style={{ textAlign:"center", padding:"24px", color:"#94a3b8", fontSize:12 }}>
+        CAAD · Tecnológico de Monterrey · Atención dental supervisada por especialistas
+      </div>
+    </div>
+  );
+}
